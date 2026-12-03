@@ -17,7 +17,16 @@ import {
   authorizationServer,
   validateAccessToken,
 } from '../../workers/mcp/src/auth/provider.ts';
-import { getStyleContext } from '../../workers/mcp/src/retrieval.ts';
+import {
+  getStyleContext,
+  styleInstruction,
+} from '../../workers/mcp/src/retrieval.ts';
+import { bannedList, describeTargets } from '../../workers/mcp/src/profile.ts';
+import {
+  findDrift,
+  findViolations,
+  genericPhrases,
+} from '../../workers/mcp/src/check.ts';
 import { extractFeatures } from '../../packages/stylometry/src/index.ts';
 import type { McpEnv } from '../../workers/mcp/src/env.ts';
 const bindings = env as unknown as McpEnv & { TEST_MIGRATIONS: D1Migration[] };
@@ -290,6 +299,7 @@ it('exposes all seven tools through the SDK HTTP client and keeps identity out o
     const list = await client.listTools();
     expect(list.tools.map((t) => t.name).sort()).toEqual([
       'add_sample',
+      'check_style',
       'delete_sample',
       'find_samples',
       'get_comment_style',
@@ -349,10 +359,144 @@ it('keeps only the rewrite tools out of client tool search', async () => {
       .filter((t) => t._meta?.['anthropic/alwaysLoad'] === true)
       .map((t) => t.name)
       .sort();
-    expect(alwaysLoaded).toEqual(['get_comment_style', 'get_style_context']);
+    expect(alwaysLoaded).toEqual([
+      'check_style',
+      'get_comment_style',
+      'get_style_context',
+    ]);
+    // The connector directory flags tools without a title or safety hints.
+    for (const t of tools) {
+      expect(t.title).toBeTruthy();
+      expect(t.annotations?.title).toBe(t.title);
+      expect(typeof t.annotations?.readOnlyHint).toBe('boolean');
+      expect(typeof t.annotations?.destructiveHint).toBe('boolean');
+      expect(t.description).not.toMatch(/^Call this/);
+    }
+    const destructive = tools
+      .filter((t) => t.annotations?.destructiveHint)
+      .map((t) => t.name);
+    expect(destructive).toEqual(['delete_sample']);
   } finally {
     await client.close();
   }
+});
+it('logs one structured line per tool call without identity or input', async () => {
+  const { tokens } = await grant();
+  const e = fakeEnv();
+  const log = vi.spyOn(console, 'log');
+  const client = await connect(tokens.access_token, e);
+  try {
+    // Tones never changes its lists, so listen streams have nothing to carry.
+    const caps = client.getServerCapabilities();
+    expect(caps?.tools?.listChanged).not.toBe(true);
+    expect(caps?.prompts?.listChanged).not.toBe(true);
+    await client.callTool({
+      name: 'add_sample',
+      arguments: {
+        text: 'My writing. '.repeat(30),
+        title: 'Test',
+        register: 'documentation',
+      },
+    });
+    await client.callTool({
+      name: 'get_style_context',
+      arguments: { text: 'Rewrite me', register: 'casual' },
+    });
+    const records = log.mock.calls
+      .filter(([r]) => (r as { event?: string })?.event === 'mcp_tool')
+      .map(([r]) => r as Record<string, unknown>);
+    expect(records).toEqual([
+      expect.objectContaining({
+        tool: 'add_sample',
+        result: 'ok',
+        register: 'documentation',
+      }),
+      expect.objectContaining({
+        tool: 'get_style_context',
+        result: 'tool_error',
+        register: 'casual',
+      }),
+    ]);
+    for (const r of records) {
+      expect(typeof r.ms).toBe('number');
+      expect(JSON.stringify(r)).not.toContain('auth0|allowed');
+      expect(JSON.stringify(r)).not.toContain('My writing');
+    }
+  } finally {
+    await client.close();
+  }
+});
+it('traces the classify call to OTEL_VPC with its prompt template and no user text', async () => {
+  const { tokens } = await grant();
+  const e = fakeEnv();
+  const sent: string[] = [];
+  const types: (string | null)[] = [];
+  Object.assign(e, {
+    OTEL_VPC: {
+      fetch: vi.fn(async (_url: string, init: RequestInit) => {
+        types.push(new Headers(init.headers).get('content-type'));
+        // Protobuf strings are raw UTF-8, so the text is searchable.
+        sent.push(new TextDecoder().decode(init.body as Uint8Array));
+        return new Response(null, { status: 200 });
+      }),
+    },
+  });
+  // clef-flash answers a choice question with one of the options.
+  const run = vi.fn(async () => ({
+    model: 'clef-flash',
+    answers: {
+      register: {
+        type: 'choice',
+        choice: 'professional',
+        confidence: 0.8,
+        probabilities: { professional: 0.9, casual: 0.1 },
+      },
+    },
+    usage: { input_tokens: 50, output_tokens: 0 },
+  }));
+  e.AI.run = run as unknown as Ai['run'];
+  const client = await connect(tokens.access_token, e);
+  try {
+    await client.callTool({
+      name: 'get_style_context',
+      arguments: { text: 'Private draft about my vacation plans' },
+    });
+  } finally {
+    await client.close();
+  }
+  // The query embedding runs alongside classify, so it exports a span too.
+  expect(types.every((t) => t === 'application/x-protobuf')).toBe(true);
+  for (const span of sent) expect(span).not.toContain('vacation');
+  const classify = sent.filter((span) => span.includes('classify_register'));
+  expect(classify).toHaveLength(1);
+  for (const expected of [
+    'gen_ai.operation.name',
+    'tones.classify-register',
+    '{{text}}',
+  ])
+    expect(classify[0]).toContain(expected);
+  // The parsed category reached the span, so classify did not fall back.
+  expect(classify[0]).toMatch(/register.{0,8}professional/s);
+  const calls = run.mock.calls as unknown as unknown[][];
+  expect(calls.find((call) => call[0] === '@cf/cloudflare/clef-flash')).toEqual(
+    [
+      '@cf/cloudflare/clef-flash',
+      {
+        model: 'clef-flash',
+        state: 'Private draft about my vacation plans',
+        questions: {
+          register: expect.objectContaining({
+            type: 'choice',
+            criteria: expect.objectContaining({
+              casual: expect.any(String),
+              general: expect.any(String),
+            }),
+          }),
+        },
+      },
+      expect.anything(),
+    ],
+  );
 });
 it('finds only my samples by source and skips deleted ones', async () => {
   const e = { ...fakeEnv(), ALLOWED_SUBS: 'auth0|allowed,auth0|other' };
@@ -403,7 +547,11 @@ it('serves the collect_writing prompt with the categories and a review step', as
   const client = await connect(tokens.access_token, fakeEnv());
   try {
     const list = await client.listPrompts();
-    expect(list.prompts.map((p) => p.name)).toEqual(['collect_writing']);
+    expect(list.prompts.map((p) => p.name)).toEqual([
+      'collect_writing',
+      'write_like_me',
+      'share_pr',
+    ]);
     const prompt = await client.getPrompt({
       name: 'collect_writing',
       arguments: { where: '~/Documents/blog', category: 'social' },
@@ -420,6 +568,81 @@ it('serves the collect_writing prompt with the categories and a review step', as
     ])
       expect(text).toContain(`- ${name}: `);
     expect(text).toContain('Do not call add_sample before I answer');
+    expect(text).not.toContain('origin auto');
+  } finally {
+    await client.close();
+  }
+});
+it('serves an unattended collect_writing prompt and records origin auto', async () => {
+  const { tokens } = await grant();
+  const e = fakeEnv();
+  const client = await connect(tokens.access_token, e);
+  try {
+    const prompt = await client.getPrompt({
+      name: 'collect_writing',
+      arguments: { since: 'the last 7 days', mode: 'auto' },
+    });
+    const text = (prompt.messages[0]!.content as { text: string }).text;
+    expect(text).toContain(
+      'Only collect writing from this point on: the last 7 days',
+    );
+    expect(text).toContain('never ask one');
+    expect(text).toContain('origin auto');
+    expect(text).toContain('whole calendar week');
+    expect(text).not.toContain('Do not call add_sample before I answer');
+    expect(text).not.toContain('during review');
+    const sample = {
+      text: 'My writing. '.repeat(30),
+      title: 'Week 47',
+      register: 'casual',
+      source: 'slack:C1:2026-11-16..2026-11-22',
+    };
+    await client.callTool({
+      name: 'add_sample',
+      arguments: { ...sample, origin: 'auto' },
+    });
+    expect(e.INGEST.addSample).toHaveBeenCalledWith('auth0|allowed', {
+      ...sample,
+      origin: 'auto',
+    });
+    // Only the inbox may mark a sample as email.
+    const forged = await client.callTool({
+      name: 'add_sample',
+      arguments: { ...sample, origin: 'email' },
+    });
+    expect(forged.isError).toBe(true);
+    const now = Date.now();
+    await bindings.DB.batch(
+      (['manual', 'auto'] as const).map((origin, i) =>
+        bindings.DB.prepare(
+          `INSERT INTO samples (id,user_id,title,register,origin,r2_key,mime,bytes,status,created_at,updated_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        ).bind(
+          ulid(),
+          'auth0|allowed',
+          origin,
+          'casual',
+          origin,
+          'k',
+          'text/markdown',
+          1,
+          'ready',
+          now + i,
+          now,
+        ),
+      ),
+    );
+    const listed = await client.callTool({
+      name: 'list_samples',
+      arguments: { origin: 'auto' },
+    });
+    expect(
+      (
+        listed.structuredContent as {
+          samples: { title: string; origin: string }[];
+        }
+      ).samples.map((r) => [r.title, r.origin]),
+    ).toEqual([['auto', 'auto']]);
   } finally {
     await client.close();
   }
@@ -532,7 +755,7 @@ it('filters stale or foreign vectors and caps exemplars at two per sample', asyn
         id,
         'auth0|allowed',
         n,
-        text,
+        `${text} Part ${n}.`,
         JSON.stringify(extractFeatures(text)),
       )
       .run();
@@ -742,4 +965,221 @@ it('scopes comment styling to the signed-in user and requires ready samples', as
   }
   const writeOnly = await grant('auth0|allowed', ['style:write']);
   await expect(connect(writeOnly.tokens.access_token, e)).rejects.toThrow();
+});
+
+it('falls back to general when a register has no ready samples', async () => {
+  const e = fakeEnv();
+  batchEmbeddings(e);
+  const ids = await seedSample(e, 'Runbook', [
+    "Run the migration first. Then restart the worker. Don't skip it.",
+  ]);
+  e.VECTORIZE.query = vi.fn(async () => ({
+    matches: ids.map((id) => ({ id, score: 0.9 })),
+    count: ids.length,
+  })) as unknown as VectorizeIndex['query'];
+  const { tokens } = await grant('auth0|allowed', ['style:read']);
+  const client = await connect(tokens.access_token, e);
+  try {
+    const context = await client.callTool({
+      name: 'get_style_context',
+      arguments: { text: 'hey, deploy is out', register: 'casual' },
+    });
+    expect(context.isError).not.toBe(true);
+    const body = context.structuredContent as Record<string, unknown>;
+    expect(body).toMatchObject({
+      register: 'general',
+      requestedRegister: 'casual',
+      note: expect.stringContaining('No ready casual samples'),
+    });
+    expect(body).not.toHaveProperty('targets');
+    expect(body.styleTargets).toEqual(
+      expect.arrayContaining([expect.stringContaining('words')]),
+    );
+    expect(body.instruction).toContain('Never use em dashes.');
+    expect((body.exemplars as unknown[]).length).toBe(1);
+    expect(e.VECTORIZE.query).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ filter: undefined }),
+    );
+    const comments = await client.callTool({
+      name: 'get_comment_style',
+      arguments: { comments: ['// restart'], register: 'social' },
+    });
+    expect(comments.structuredContent).toMatchObject({
+      register: 'general',
+      requestedRegister: 'social',
+    });
+  } finally {
+    await client.close();
+  }
+});
+it('serves the write_like_me prompt around get_style_context', async () => {
+  const { tokens } = await grant();
+  const client = await connect(tokens.access_token, fakeEnv());
+  try {
+    const prompt = await client.getPrompt({
+      name: 'write_like_me',
+      arguments: {
+        text: 'Tell the team the deploy is out.',
+        category: 'casual',
+      },
+    });
+    const text = (prompt.messages[0]!.content as { text: string }).text;
+    expect(text).toContain('get_style_context');
+    expect(text).toContain('register casual');
+    expect(text).toContain('<text>\nTell the team the deploy is out.\n</text>');
+    const inferred = await client.getPrompt({
+      name: 'write_like_me',
+      arguments: { text: 'x', category: 'nonsense' },
+    });
+    expect((inferred.messages[0]!.content as { text: string }).text).toContain(
+      'omit register',
+    );
+  } finally {
+    await client.close();
+  }
+});
+it('serves the share_pr prompt for one-line PR shares', async () => {
+  const { tokens } = await grant();
+  const client = await connect(tokens.access_token, fakeEnv());
+  try {
+    const url = 'https://github.com/example/repo/pull/23';
+    const prompt = await client.getPrompt({
+      name: 'share_pr',
+      arguments: { url, notes: 'mention the config fix' },
+    });
+    const text = (prompt.messages[0]!.content as { text: string }).text;
+    expect(text).toContain(`Read the PR at ${url}`);
+    expect(text).toContain('get_style_context with register pr');
+    expect(text).toContain('<--');
+    expect(text).toContain('check_style');
+    expect(text).toContain('<notes>\nmention the config fix\n</notes>');
+    const bare = await client.getPrompt({
+      name: 'share_pr',
+      arguments: { url },
+    });
+    expect((bare.messages[0]!.content as { text: string }).text).not.toContain(
+      '<notes>',
+    );
+    await expect(
+      client.getPrompt({
+        name: 'share_pr',
+        arguments: { url: 'https://example.com/pull/1' },
+      }),
+    ).rejects.toThrow();
+  } finally {
+    await client.close();
+  }
+});
+it('describes targets and hard rules in plain words', () => {
+  expect(bannedList({ em_dash: 'banned' })).toBe('em dashes');
+  expect(
+    bannedList({
+      em_dash: 'banned',
+      opening_parenthesis: 'banned',
+      closing_parenthesis: 'banned',
+      semicolon: 'banned',
+      emoji: 'allowed',
+    }),
+  ).toBe('em dashes, parentheses and semicolons');
+  expect(bannedList({ em_dash: 'allowed' })).toBe('');
+  expect(styleInstruction({ em_dash: 'allowed' })).not.toContain('Never use');
+  expect(
+    describeTargets({
+      'sentenceLength.p50': { mean: 12.4, stdev: 3, p25: 9, p75: 15 },
+      contractionsPer100: { mean: 0.1, stdev: 0 },
+      usesLists: { mean: 0.25, stdev: 0.4 },
+      'punctuationPer1k.;': { mean: 0, stdev: 0 },
+      emojiPer1k: { mean: 2, stdev: 1 },
+    }),
+  ).toEqual([
+    'Median sentence length about 12 words; most passages between 9 and 15.',
+    'Rarely uses contractions.',
+    'Uses bullet or numbered lists in 25% of passages.',
+    'Per 1,000 words: 0 semicolons.',
+    'About 2 emoji per 1,000 words.',
+  ]);
+});
+it('finds banned marks outside code and links, stock phrases, and drift', () => {
+  const violations = findViolations(
+    'Ship it — then rest; see `a;b` and https://x.dev/a;b',
+    {
+      em_dash: 'banned',
+      semicolon: 'banned',
+      colon: 'banned',
+      comma: 'allowed',
+    },
+  );
+  expect(violations.map((v) => [v.rule, v.count])).toEqual([
+    ['em_dash', 1],
+    ['semicolon', 1],
+  ]);
+  expect(violations[0]!.excerpts[0]).toContain('Ship it — then');
+  expect(
+    genericPhrases(
+      "Don’t hesitate to reach out! We're Utilizing a seamlessly robust, cutting-edge flow. Delving in.",
+    ).sort(),
+  ).toEqual(
+    [
+      'cutting-edge',
+      'delving',
+      "don't hesitate to",
+      'seamlessly',
+      'utilizing',
+    ].sort(),
+  );
+  expect(genericPhrases('The pipeline uses leverage ratios.')).toEqual([
+    'leverage',
+  ]);
+  expect(genericPhrases('Somebody delivered it.')).toEqual([]);
+  const targets = {
+    contractionsPer100: { mean: 0.3, stdev: 0.4 },
+    'sentenceLength.p50': { mean: 7, stdev: 4 },
+  };
+  const casual =
+    "It's done and we've shipped it. I'm happy and you're happy. That's great, isn't it? We'll see. ".repeat(
+      3,
+    );
+  expect(findDrift(casual, targets).map((d) => d.feature)).toEqual([
+    'contractionsPer100',
+  ]);
+  expect(findDrift("It's short. We're done.", targets)).toEqual([]);
+});
+it('checks a draft against my rules and skips phrases my samples use', async () => {
+  const e = fakeEnv();
+  await seedSample(e, 'Notes', [
+    'We leverage the cache here. Run the migration first, then restart.',
+  ]);
+  const { tokens } = await grant('auth0|allowed', ['style:read']);
+  const client = await connect(tokens.access_token, e);
+  try {
+    const output = await client.callTool({
+      name: 'check_style',
+      arguments: {
+        text: 'We leverage the cache — and moving forward we utilize it.',
+        register: 'casual',
+      },
+    });
+    expect(output.isError).not.toBe(true);
+    expect(output.structuredContent).toMatchObject({
+      register: 'general',
+      requestedRegister: 'casual',
+      passed: false,
+      violations: [{ rule: 'em_dash', count: 1 }],
+      phrases: ['moving forward', 'utilize'],
+      drift: [],
+    });
+    expect(e.AI.run).not.toHaveBeenCalled();
+    expect(e.VECTORIZE.query).not.toHaveBeenCalled();
+    const clean = await client.callTool({
+      name: 'check_style',
+      arguments: { text: 'Run the migration, then restart.' },
+    });
+    expect(clean.structuredContent).toMatchObject({
+      passed: true,
+      instruction: expect.stringContaining('No problems'),
+    });
+  } finally {
+    await client.close();
+  }
 });

@@ -30,11 +30,14 @@
     "auth:connect": "node --env-file-if-exists=.env --experimental-strip-types scripts/connect-mcp.ts",
     "auth:disconnect": "node --env-file-if-exists=.env --experimental-strip-types scripts/disconnect-mcp.ts",
     "benchmark:mcp": "node --env-file-if-exists=.env --experimental-strip-types scripts/benchmark-mcp.ts",
-    "test:compatibility": "node --env-file-if-exists=.env --experimental-strip-types scripts/check-mcp-compatibility.ts"
+    "test:compatibility": "node --env-file-if-exists=.env --experimental-strip-types scripts/check-mcp-compatibility.ts",
+    "reembed": "node --env-file-if-exists=.env --experimental-strip-types scripts/reembed.ts"
   },
   "devDependencies": {
+    "@bufbuild/protobuf": "2.17.0",
     "@cloudflare/vitest-plugin": "1.4.7",
     "@cloudflare/workers-types": "5.20261023.1",
+    "@datadog/flagging-core": "3.4.0",
     "@types/node": "24.19.2",
     "jsonc-parser": "3.3.1",
     "prettier": "3.6.2",

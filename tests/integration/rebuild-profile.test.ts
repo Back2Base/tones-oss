@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { env, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
 import { applyD1Migrations, type D1Migration } from 'cloudflare:test';
 import {
@@ -6,6 +6,8 @@ import {
   selectExemplars,
   deriveHardRules,
   deriveGuide,
+  guideTargets,
+  measuredPhrases,
   snapshot,
   writeProfile,
   RebuildProfile,
@@ -18,6 +20,8 @@ import {
   rebuildProfile,
 } from '../../workers/ingest/src/rebuild.ts';
 import { loadProfile } from '../../workers/mcp/src/profile.ts';
+import { loadReadyProfile } from '../../workers/mcp/src/retrieval.ts';
+import { checkStyle } from '../../workers/mcp/src/check.ts';
 import type { McpEnv } from '../../workers/mcp/src/env.ts';
 import type { IngestEnv } from '../../workers/ingest/src/env.ts';
 const bindings = env as unknown as IngestEnv & {
@@ -113,7 +117,7 @@ it('validates guides, retries invalid JSON once, and uses the gateway and schema
     expect.objectContaining({
       response_format: expect.objectContaining({ type: 'json_schema' }),
     }),
-    { gateway: { id: e.AI_GATEWAY_ID } },
+    { gateway: { id: e.AI_GATEWAY_ID, skipCache: true } },
   );
   run
     .mockReset()
@@ -121,6 +125,79 @@ it('validates guides, retries invalid JSON once, and uses the gateway and schema
     .mockResolvedValueOnce(completion(guide));
   await expect(deriveGuide(e, 'general', {}, [])).resolves.toEqual(guide);
   expect(run).toHaveBeenCalledTimes(2);
+});
+const claudeReply = (text: string, stop_reason = 'end_turn', status = 200) =>
+  new Response(
+    JSON.stringify(
+      status === 200
+        ? {
+            content: [
+              { type: 'thinking', thinking: '' },
+              { type: 'text', text },
+            ],
+            stop_reason,
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }
+        : { error: { message: 'bad key' } },
+    ),
+    { status },
+  );
+function claudeEnv(...replies: Response[]) {
+  const gatewayRun = vi.fn();
+  for (const reply of replies) gatewayRun.mockResolvedValueOnce(reply);
+  const gateway = vi.fn(() => ({ run: gatewayRun }));
+  const e = {
+    ...makeEnv(),
+    MODEL_GUIDE: 'anthropic/claude-opus-5-5',
+    AI: { run: vi.fn(), gateway } as unknown as Ai,
+  };
+  return { e, gateway, gatewayRun };
+}
+it('derives guides with Claude through the guide gateway with a schema Claude accepts', async () => {
+  const { e, gateway, gatewayRun } = claudeEnv(
+    claudeReply('not json'),
+    claudeReply(JSON.stringify(guide)),
+  );
+  expect(await deriveGuide(e, 'general', {}, [chunk('a')])).toEqual(guide);
+  expect(e.AI.run).not.toHaveBeenCalled();
+  expect(gateway).toHaveBeenCalledWith('unified-gateway');
+  expect(gatewayRun).toHaveBeenCalledTimes(2);
+  const request = gatewayRun.mock.lastCall![0];
+  expect(request).toMatchObject({
+    provider: 'anthropic',
+    endpoint: 'v1/messages',
+    headers: { 'cf-aig-skip-cache': true },
+    query: {
+      model: 'claude-opus-5-5',
+      fallbacks: 'default',
+      output_config: { format: { type: 'json_schema' } },
+    },
+  });
+  const schema = JSON.stringify(request.query.output_config.format.schema);
+  expect(schema).not.toContain('minLength');
+  expect(schema).not.toContain('$schema');
+  expect(schema).toContain('"additionalProperties":false');
+});
+it('fails Claude guides on truncation, refusal, and HTTP errors', async () => {
+  const truncated = claudeEnv(
+    claudeReply('{', 'max_tokens'),
+    claudeReply('{', 'max_tokens'),
+  );
+  await expect(deriveGuide(truncated.e, 'general', {}, [])).rejects.toThrow(
+    'Truncated guide',
+  );
+  const refused = claudeEnv(
+    claudeReply('', 'refusal'),
+    claudeReply('', 'refusal'),
+  );
+  await expect(deriveGuide(refused.e, 'general', {}, [])).rejects.toThrow(
+    'Invalid guide: refusal',
+  );
+  const broken = claudeEnv(claudeReply('', 'end_turn', 401));
+  await expect(deriveGuide(broken.e, 'general', {}, [])).rejects.toThrow(
+    'Guide model HTTP 401: bad key',
+  );
+  expect(broken.gatewayRun).toHaveBeenCalledTimes(1);
 });
 it.each([[[]], [['em-dashes', 'Avoid em dash punctuation']]])(
   'sanitizes em-dash mentions and characters without retrying (avoid: %j)',
@@ -144,7 +221,9 @@ it.each([[[]], [['em-dashes', 'Avoid em dash punctuation']]])(
       }),
     );
     e.AI.run = run;
-    await expect(deriveGuide(e, 'general', {}, [])).resolves.toEqual({
+    // Signature phrases must appear in the evidence to survive.
+    const evidence = [{ ...chunk('a'), text: 'Hello—friend' }];
+    await expect(deriveGuide(e, 'general', {}, evidence)).resolves.toEqual({
       ...guide,
       voice: 'Direct, clear',
       rules: ['Lead, then explain'],
@@ -327,7 +406,7 @@ it('excludes tombstones and non-ready samples, and filters category snapshots', 
   expect((await snapshot(e, 'u', 'general', 'deleted')).count).toBe(0);
 });
 
-it.each(['em dash', 'em-dash', 'emdash'])(
+it.each(['em dash', 'em-dash', 'emdash', 'em\u2011dashes'])(
   'accepts %s in avoid',
   async (avoid) => {
     const e = makeEnv();
@@ -339,6 +418,26 @@ it.each(['em dash', 'em-dash', 'emdash'])(
     });
   },
 );
+it('drops a quoted em dash and spaced en dashes from the guide', async () => {
+  const e = makeEnv();
+  e.AI.run = vi.fn().mockResolvedValue(
+    completion({
+      ...guide,
+      avoid: ['Em\u2011dashes (—) and en\u2011dashes (–).', 'Semicolons'],
+      examples_of_transformations: [
+        { generic: 'Bump it.', mine: 'bump it a notch – should be fine' },
+      ],
+      rules: ['Keep sentences between 13–21 words.'],
+    }),
+  );
+  await expect(deriveGuide(e, 'general', {}, [])).resolves.toMatchObject({
+    avoid: ['Semicolons', 'em dashes'],
+    examples_of_transformations: [
+      { generic: 'Bump it.', mine: 'bump it a notch, should be fine' },
+    ],
+    rules: ['Keep sentences between 13–21 words.'],
+  });
+});
 it('rejects truncated completions and retains the response fallback', async () => {
   const e = makeEnv();
   const run = vi.fn().mockResolvedValue(completion(guide, 'length'));
@@ -474,4 +573,146 @@ it('continues after exhausted guide retries and cleans failed, written and empty
   } finally {
     warn.mockRestore();
   }
+});
+
+it('sends the guide model trimmed, rounded targets and cross-sample phrases', async () => {
+  const base = chunk('a', 4.123456);
+  const targets = aggregate([
+    {
+      ...base,
+      features: {
+        ...base.features,
+        functionWordFrequencies: { the: 0.05 },
+        sentenceLength: { mean: 30, stdev: 9, p50: 12.345 },
+      },
+    },
+  ]);
+  const trimmed = guideTargets(targets);
+  expect(Object.keys(trimmed)).not.toContain('functionWordFrequencies.the');
+  expect(Object.keys(trimmed)).not.toContain('sentenceLength.stdev');
+  expect(trimmed['sentenceLength.p50']).toEqual({
+    mean: 12.35,
+    p25: 12.35,
+    p75: 12.35,
+  });
+  const phrased = (sample_id: string, features: Record<string, unknown>) => ({
+    ...chunk(sample_id),
+    features,
+  });
+  const phrases = measuredPhrases([
+    phrased('a', {
+      signaturePhrases: [
+        { text: 'to be fair', count: 2 },
+        { text: 'not null', count: 30 },
+      ],
+      greetings: ['Hey Sam,'],
+      signoffs: ['Thanks!'],
+    }),
+    phrased('b', {
+      signaturePhrases: [{ text: 'To be fair', count: 1 }],
+      greetings: ['hey all'],
+      signoffs: ['thanks'],
+    }),
+  ]);
+  expect(phrases).toEqual({
+    signature: ['to be fair'],
+    openers: [],
+    greetings: ['hey'],
+    signoffs: ['thanks'],
+  });
+  const e = makeEnv();
+  const run = vi.fn().mockResolvedValue(
+    completion({
+      ...guide,
+      signature_phrases: ['to be fair', 'Ship it', 'synergy wins'],
+    }),
+  );
+  e.AI.run = run;
+  const result = await deriveGuide(
+    e,
+    'general',
+    targets,
+    [{ ...chunk('a'), text: 'OK, ship  it today.' }],
+    phrases,
+  );
+  expect(result.signature_phrases).toEqual(['to be fair', 'Ship it']);
+  const sent = JSON.parse(run.mock.calls[0]![1].messages[1].content);
+  expect(sent.measured_phrases).toEqual(phrases);
+  expect(sent.targets).not.toHaveProperty(['functionWordFrequencies.the']);
+});
+
+describe('register fallback', () => {
+  const learned = async (register: string, voice: string, hardRules = {}) =>
+    bindings.DB.prepare(
+      `INSERT INTO profiles VALUES ('u',?,1,3,?,?,?,'test',1)`,
+    )
+      .bind(
+        register,
+        JSON.stringify({ 'sentenceLength.p50': { mean: 5, stdev: 0.1 } }),
+        JSON.stringify({ ...guide, register, voice, rules: [voice] }),
+        JSON.stringify({ em_dash: 'banned', ...hardRules }),
+      )
+      .run();
+  const mcp = () => makeEnv() as unknown as McpEnv;
+
+  it('uses the exact register when it has samples', async () => {
+    await learned('professional', 'Formal');
+    await learned('documentation', 'Precise');
+    expect(await loadReadyProfile(mcp(), 'u', 'professional')).toMatchObject({
+      register: 'professional',
+      guide: { voice: 'Formal' },
+    });
+  });
+
+  it('borrows documentation for professional instead of pooled general', async () => {
+    await learned('documentation', 'Precise');
+    await learned('general', 'Slangy');
+    const profile = await loadReadyProfile(mcp(), 'u', 'professional');
+    expect(profile).toMatchObject({
+      register: 'documentation',
+      fallback: 'proxy',
+      guide: { voice: 'Precise' },
+    });
+    expect('note' in profile && profile.note).toContain('professional');
+  });
+
+  it('goes neutral when only incompatible registers have samples', async () => {
+    await learned('general', 'Slangy', { question_mark: 'banned' });
+    await bindings.DB.prepare(
+      `INSERT INTO settings(user_id,overrides_json) VALUES ('u','{"semicolon":"banned"}')`,
+    ).run();
+    const profile = await loadReadyProfile(mcp(), 'u', 'professional');
+    expect(profile).toMatchObject({
+      register: 'professional',
+      source: 'neutral',
+      fallback: 'neutral',
+      targets: {},
+      guide: { rules: [], avoid: [] },
+      // Only the user's own settings; bans learned from casual chat drop.
+      hardRules: { em_dash: 'banned', semicolon: 'banned' },
+    });
+    expect(JSON.stringify(profile.guide)).not.toContain('Slangy');
+  });
+
+  it('keeps pooled general for registers without a proxy', async () => {
+    await learned('general', 'Mixed');
+    expect(await loadReadyProfile(mcp(), 'u', 'casual')).toMatchObject({
+      register: 'general',
+      guide: { voice: 'Mixed' },
+    });
+  });
+
+  it('skips drift in check_style when the profile is borrowed', async () => {
+    await learned('documentation', 'Precise');
+    const long = Array.from(
+      { length: 4 },
+      () =>
+        'This sentence is written to be very much longer than five words so that drift would certainly be flagged.',
+    ).join(' ');
+    const result = await checkStyle(mcp(), 'u', long, 'professional');
+    expect(result).toMatchObject({ register: 'documentation', drift: [] });
+    expect(result.note).toContain('professional');
+    const exact = await checkStyle(mcp(), 'u', long, 'documentation');
+    expect(exact.drift.length).toBeGreaterThan(0);
+  });
 });

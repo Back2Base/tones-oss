@@ -1,5 +1,8 @@
 {
   "name": "@style/mcp",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "@datadog/flagging-core": "3.4.0"
+  }
 }

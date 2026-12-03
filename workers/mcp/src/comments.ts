@@ -1,7 +1,13 @@
 import type { Register } from '../../../packages/shared/src/index.ts';
 import type { McpEnv } from './env.ts';
-import type { Target, Targets } from './profile.ts';
-import { embedQueries, findExemplars, loadReadyProfile } from './retrieval.ts';
+import { bannedList, type Target, type Targets } from './profile.ts';
+import { getFlags } from './flags.ts';
+import {
+  embedQueries,
+  embedRoute,
+  findExemplars,
+  loadReadyProfile,
+} from './retrieval.ts';
 // Prose targets that still describe a one-line comment; paragraph and
 // vocabulary-diversity measures are noise at this length.
 const COMMENT_TARGETS = [
@@ -11,8 +17,17 @@ const COMMENT_TARGETS = [
 ] as const;
 const GUIDE_KEYS = ['voice', 'rules', 'avoid'] as const;
 const EXCERPT_CHARS = 600;
-export const COMMENT_INSTRUCTION =
-  'Rewrite each comment yourself in my voice, using this context. Keep identifiers, code references, paths, TODO/FIXME tags, comment markers, and meaning unchanged. Keep each comment about as short as the original. Never use em dashes.';
+export function commentInstruction(hardRules: Record<string, string>) {
+  const banned = bannedList(hardRules);
+  return [
+    'Rewrite each comment yourself in my voice, using this context.',
+    'Keep identifiers, code references, paths, TODO/FIXME tags, comment markers, and meaning unchanged.',
+    'Keep each comment about as short as the original, and do not add comments that restate what the code plainly does.',
+    banned && `Never use ${banned}.`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
 const round = (n: number, places = 2) => Number(n.toFixed(places));
 // Exemplars are prose paragraphs; a few leading sentences show the voice.
 function excerpt(text: string) {
@@ -42,16 +57,25 @@ export async function getCommentStyle(
   k: number,
 ) {
   const profile = await loadReadyProfile(env, userId, register);
-  const vectors = await embedQueries(env, [...new Set(comments)]);
-  const exemplars = await findExemplars(
-    env,
-    userId,
-    register,
-    profile.targets,
-    centroid(vectors),
-    k,
-    true,
-  );
+  // A neutral profile has no exemplars to find, so it needs no embedding.
+  const exemplars =
+    'fallback' in profile && profile.fallback === 'neutral'
+      ? []
+      : await findExemplars(
+          env,
+          userId,
+          profile.register,
+          profile.targets,
+          centroid(
+            await embedQueries(
+              env,
+              [...new Set(comments)],
+              embedRoute(await getFlags(env), userId),
+            ),
+          ),
+          k,
+          true,
+        );
   const targets: Targets = {};
   for (const key of COMMENT_TARGETS) {
     const target = profile.targets[key];
@@ -62,7 +86,9 @@ export async function getCommentStyle(
   }
   return {
     profileVersion: profile.profileVersion,
-    register,
+    register: profile.register,
+    requestedRegister: register,
+    ...('note' in profile && { note: profile.note }),
     source: profile.source,
     commentCount: comments.length,
     guide: Object.fromEntries(
@@ -78,6 +104,6 @@ export async function getCommentStyle(
       sampleTitle: x.sampleTitle,
       score: round(x.score, 3),
     })),
-    instruction: COMMENT_INSTRUCTION,
+    instruction: commentInstruction(profile.hardRules),
   };
 }
