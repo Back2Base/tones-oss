@@ -1,8 +1,10 @@
 import { ulid } from 'ulid';
 import {
+  isOrigin,
   isRegister,
   LIMITS,
   REGISTERS,
+  type Origin,
   type Register,
 } from '../../../packages/shared/src/index.ts';
 import type { IngestEnv } from './env.ts';
@@ -63,6 +65,7 @@ export async function storeSample(
     title: string;
     register: Register;
     source?: string;
+    origin?: Origin;
     ext: string;
   },
 ) {
@@ -90,8 +93,8 @@ export async function storeSample(
   // Pending metadata must exist before R2 can deliver an object-create notification.
   await env.DB.prepare(
     `INSERT INTO samples
-    (id,user_id,title,register,source,content_sha256,r2_key,mime,bytes,status,created_at,updated_at)
-    VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)`,
+    (id,user_id,title,register,source,origin,content_sha256,r2_key,mime,bytes,status,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?)`,
   )
     .bind(
       sampleId,
@@ -99,6 +102,7 @@ export async function storeSample(
       input.title,
       input.register,
       input.source ?? null,
+      input.origin ?? 'manual',
       sha,
       key,
       mime,
@@ -153,9 +157,17 @@ export async function contentHash(body: ArrayBuffer | string) {
 export async function addSample(
   env: IngestEnv,
   userId: string,
-  input: { text: string; title: string; register: Register; source?: string },
+  input: {
+    text: string;
+    title: string;
+    register: Register;
+    source?: string;
+    origin?: Origin;
+  },
 ) {
   const metadata = validateMetadata(input.title, input.register, input.source);
+  if (input.origin !== undefined && !isOrigin(input.origin))
+    throw new InputError('Invalid origin');
   if (
     typeof input.text !== 'string' ||
     input.text.length < LIMITS.sampleMinChars ||
@@ -165,6 +177,7 @@ export async function addSample(
   }
   return storeSample(env, userId, {
     ...metadata,
+    ...(input.origin && { origin: input.origin }),
     body: input.text,
     ext: '.md',
   });

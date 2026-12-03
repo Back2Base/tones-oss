@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { api, sql } from './cloudflare.ts';
+import { api, sql, vectorIndex } from './cloudflare.ts';
 const base = process.env.INGEST_URL;
 if (!base) throw new Error('Set INGEST_URL to the deployed style-ingest URL');
 const fixture = spawnSync('python3', ['scripts/create-fixtures.py'], {
@@ -130,6 +130,9 @@ try {
       );
       assert.ok(row.chunk_count > 0);
       assert.ok(row.word_count > 1500);
+      // The API token reaches Workers AI but not the gateway's OpenAI key. A qwen
+      // vector has the index's 1024 dimensions, and this check filters by sampleId,
+      // so a model mismatch with MODEL_EMBED does not affect it.
       const embedding = await api<{ data: number[][] }>(
         'ai/run/@cf/qwen/qwen3-embedding-0.6b',
         'POST',
@@ -138,7 +141,7 @@ try {
       let matches: { id: string }[] = [];
       for (let retry = 0; retry < 30; retry++) {
         const query = await api<{ matches: { id: string }[] }>(
-          'vectorize/v2/indexes/style-chunks/query',
+          `vectorize/v2/indexes/${vectorIndex}/query`,
           'POST',
           {
             vector: embedding.data[0],

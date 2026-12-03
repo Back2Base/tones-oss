@@ -9,6 +9,11 @@
   "observability": {
     "enabled": true
   },
+  // LLM spans go to an OTLP collector reached through a VPC service. Replace
+  // the service_id with your own.
+  "vpc_services": [
+    { "binding": "OTEL_VPC", "service_id": "00000000-0000-0000-0000-000000000000", "remote": true }
+  ],
   "ai": {
     "binding": "AI"
   },
@@ -62,7 +67,8 @@
   "vars": {
     "MODEL_GUIDE": "@cf/openai/gpt-oss-120b",
     "MODEL_EMBED": "@cf/qwen/qwen3-embedding-0.6b",
-    "AI_GATEWAY_ID": "style-mcp"
+    "AI_GATEWAY_ID": "style-mcp",
+    "AI_GATEWAY_EXTERNAL": "unified-gateway"
   },
   "services": [
     {

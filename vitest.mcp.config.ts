@@ -13,7 +13,7 @@ export default defineConfig({
         bindings: {
           PUBLIC_ORIGIN: 'https://tones.example.com',
           MODEL_EMBED: '@cf/qwen/qwen3-embedding-0.6b',
-          MODEL_CLASSIFY: '@cf/zai-org/glm-4.7-flash',
+          MODEL_CLASSIFY: '@cf/cloudflare/clef-flash',
           AI_GATEWAY_ID: 'style-mcp',
           AUTH0_DOMAIN: 'auth.example.com',
           AUTH0_CLIENT_ID: 'tones-client',

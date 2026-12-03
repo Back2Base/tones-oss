@@ -1,11 +1,13 @@
 import { NonRetryableError } from 'cloudflare:workflows';
 import type { IngestParams } from '../../../packages/shared/src/index.ts';
 import { extractFeatures } from '../../../packages/stylometry/src/index.ts';
+import { traced } from '../../../packages/shared/src/llm-send.ts';
 import type { IngestEnv } from './env.ts';
 import { cleanText } from './clean.ts';
 import { segmentText } from './segment.ts';
 import { artifactKey, extension, MIME, readJson, userKey } from './storage.ts';
 import { kickProfile } from './rebuild.ts';
+import { embed } from '../../../packages/shared/src/embed.ts';
 export type Chunk = {
   id: string;
   ord: number;
@@ -161,26 +163,23 @@ export async function embedBatch(
     offset,
     offset + EMBED_BATCH_SIZE,
   );
-  const result = await env.AI.run(
-    env.MODEL_EMBED,
-    { documents: chunks.map((c) => c.text) },
-    { gateway: { id: env.AI_GATEWAY_ID, skipCache: false } },
+  const result = await traced(
+    env.OTEL_VPC,
+    'style-ingest',
+    {
+      name: 'embed_samples',
+      operation: 'embeddings',
+      model: env.MODEL_EMBED,
+      attributes: { 'tones.batch_size': chunks.length },
+    },
+    () =>
+      embed(
+        env,
+        chunks.map((c) => c.text),
+        'documents',
+      ),
   );
-  const data = (result as { data?: number[][] }).data;
-  if (
-    !Array.isArray(data) ||
-    data.length !== chunks.length ||
-    data.some(
-      (v) =>
-        !Array.isArray(v) ||
-        v.length !== 1024 ||
-        v.some((n) => typeof n !== 'number' || !Number.isFinite(n)),
-    )
-  ) {
-    throw new Error(
-      'Embedding model must return one 1024-dimensional vector per chunk',
-    );
-  }
+  const { data } = result;
   const vectors: VectorizeVector[] = chunks.map((c, i) => ({
     id: c.id,
     namespace: p.userId,

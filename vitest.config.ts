@@ -17,6 +17,7 @@ export default defineConfig({
         bindings: {
           MODEL_EMBED: '@cf/qwen/qwen3-embedding-0.6b',
           AI_GATEWAY_ID: 'style-mcp',
+          AI_GATEWAY_EXTERNAL: 'unified-gateway',
           TEST_MIGRATIONS: migrations,
         },
       },

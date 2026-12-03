@@ -16,34 +16,147 @@ export type Target = {
 };
 export type Targets = Record<string, Target>;
 export class ToolError extends Error {}
-export async function loadProfile(
+export const RULE_NAMES: Record<string, string> = {
+  em_dash: 'em dashes',
+  en_dash: 'en dashes',
+  semicolon: 'semicolons',
+  ellipsis: 'ellipses',
+  opening_parenthesis: 'parentheses',
+  closing_parenthesis: 'parentheses',
+  double_quote: 'double quotes',
+  apostrophe: 'apostrophes',
+  comma: 'commas',
+  colon: 'colons',
+  exclamation_mark: 'exclamation marks',
+  question_mark: 'question marks',
+  period: 'periods',
+  hyphenated_compound: 'hyphenated compounds',
+  emoji: 'emoji',
+};
+// Hard rules as plain words for an instruction, e.g. "em dashes and semicolons".
+export function bannedList(hardRules: Record<string, string>) {
+  const names = [
+    ...new Set(
+      Object.entries(hardRules)
+        .filter(([, rule]) => rule === 'banned')
+        .map(([key]) => RULE_NAMES[key] ?? key.replace(/_/g, ' ')),
+    ),
+  ];
+  return names.length < 2
+    ? (names[0] ?? '')
+    : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+}
+const fixed = (n: number, places = 1) => Number(n.toFixed(places));
+const PUNCTUATION: [string, string][] = [
+  [',', 'commas'],
+  [';', 'semicolons'],
+  [':', 'colons'],
+  ['!', 'exclamation marks'],
+  ['?', 'question marks'],
+  ['(', 'parentheses'],
+  ['ellipsis', 'ellipses'],
+];
+// Raw targets hold dozens of distributions; a writer can act on a few sentences.
+export function describeTargets(targets: Targets): string[] {
+  const t = (key: string) => targets[key];
+  const lines: string[] = [];
+  const sentence = t('sentenceLength.p50') ?? t('sentenceLength.mean');
+  if (sentence?.mean)
+    lines.push(
+      sentence.p25 !== undefined && sentence.p75 !== undefined
+        ? `Median sentence length about ${fixed(sentence.mean, 0)} words; most passages between ${fixed(sentence.p25, 0)} and ${fixed(sentence.p75, 0)}.`
+        : `Sentences average about ${fixed(sentence.mean, 0)} words.`,
+    );
+  const paragraph = t('paragraphLength.mean');
+  if (paragraph?.mean)
+    lines.push(`Paragraphs average ${fixed(paragraph.mean)} sentences.`);
+  const contractions = t('contractionsPer100');
+  if (contractions)
+    lines.push(
+      contractions.mean < 0.3
+        ? 'Rarely uses contractions.'
+        : `About ${fixed(contractions.mean)} contractions per 100 words.`,
+    );
+  const lowercase = t('lowercaseSentenceShare');
+  if (lowercase && lowercase.mean >= 0.1)
+    lines.push(
+      `Starts ${Math.round(lowercase.mean * 100)}% of sentences in lowercase.`,
+    );
+  const lists = t('usesLists');
+  if (lists)
+    lines.push(
+      lists.mean >= 0.05
+        ? `Uses bullet or numbered lists in ${Math.round(lists.mean * 100)}% of passages.`
+        : 'Almost never uses bullet or numbered lists.',
+    );
+  const marks = PUNCTUATION.flatMap(([mark, name]) => {
+    const target = t(`punctuationPer1k.${mark}`);
+    return target ? [`${fixed(target.mean)} ${name}`] : [];
+  });
+  if (marks.length) lines.push(`Per 1,000 words: ${marks.join(', ')}.`);
+  const emoji = t('emojiPer1k');
+  if (emoji)
+    lines.push(
+      emoji.mean < 0.5
+        ? 'Rarely uses emoji.'
+        : `About ${fixed(emoji.mean)} emoji per 1,000 words.`,
+    );
+  return lines;
+}
+type ProfileRow = {
+  version: number;
+  sample_count: number;
+  targets_json: string;
+  guide_json: string;
+  hard_rules_json: string;
+  created_at: number;
+};
+// A learned profile is hidden once a rebuild is pending for it.
+const PROFILE_SQL = `SELECT p.* FROM profiles p WHERE p.user_id=? AND p.register=?
+  AND NOT EXISTS (SELECT 1 FROM profile_rebuild_requests r WHERE r.user_id=p.user_id AND r.register=p.register AND r.dirty_at>=p.created_at)
+  ORDER BY p.version DESC LIMIT 1`;
+// D1 sits in one region, so each round trip costs tens of milliseconds from
+// the edge. One batch reads the learned profile for every register asked for
+// plus the user's settings.
+export async function readProfiles(
   env: McpEnv,
   userId: string,
-  register: Register,
+  registers: Register[],
 ) {
-  const profile = await env.DB.prepare(
-    `SELECT p.* FROM profiles p WHERE p.user_id=? AND p.register=?
-    AND NOT EXISTS (SELECT 1 FROM profile_rebuild_requests r WHERE r.user_id=p.user_id AND r.register=p.register AND r.dirty_at>=p.created_at)
-    ORDER BY p.version DESC LIMIT 1`,
-  )
-    .bind(userId, register)
-    .first<{
-      version: number;
-      sample_count: number;
-      targets_json: string;
-      guide_json: string;
-      hard_rules_json: string;
-      created_at: number;
-    }>();
-  const settings = await env.DB.prepare(
-    'SELECT overrides_json FROM settings WHERE user_id=?',
-  )
-    .bind(userId)
-    .first<{ overrides_json: string }>();
+  const results = await env.DB.batch<Record<string, unknown>>([
+    ...registers.map((register) =>
+      env.DB.prepare(PROFILE_SQL).bind(userId, register),
+    ),
+    env.DB.prepare('SELECT overrides_json FROM settings WHERE user_id=?').bind(
+      userId,
+    ),
+  ]);
+  const settings = results.at(-1)?.results[0] as
+    | { overrides_json: string }
+    | undefined;
   const overrides: Record<string, string> = {
     em_dash: 'banned',
     ...(settings ? JSON.parse(settings.overrides_json) : {}),
   };
+  const learned = new Map(
+    registers.map((register, i) => [
+      register,
+      results[i]?.results[0] as ProfileRow | undefined,
+    ]),
+  );
+  return { learned, overrides };
+}
+export async function loadProfile(
+  env: McpEnv,
+  userId: string,
+  register: Register,
+  read?: Awaited<ReturnType<typeof readProfiles>>,
+) {
+  const { learned, overrides } =
+    read && read.learned.has(register)
+      ? read
+      : await readProfiles(env, userId, [register]);
+  const profile = learned.get(register);
   if (profile)
     return {
       profileVersion: profile.version,

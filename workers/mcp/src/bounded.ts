@@ -1,5 +1,8 @@
-export async function boundedText(input: Request | Response, maxBytes: number) {
-  if (!input.body) return '';
+export async function boundedBytes(
+  input: Request | Response,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!input.body) return new Uint8Array();
   const reader = input.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -23,5 +26,10 @@ export async function boundedText(input: Request | Response, maxBytes: number) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  return bytes;
+}
+export async function boundedText(input: Request | Response, maxBytes: number) {
+  return new TextDecoder('utf-8', { fatal: true }).decode(
+    await boundedBytes(input, maxBytes),
+  );
 }

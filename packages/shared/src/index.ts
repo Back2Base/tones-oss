@@ -3,6 +3,7 @@ export const REGISTERS = [
   'professional',
   'documentation',
   'social',
+  'pr',
   'general',
 ] as const;
 export type Register = (typeof REGISTERS)[number];
@@ -15,9 +16,19 @@ export const REGISTER_DESCRIPTIONS: Record<Register, string> = {
   documentation:
     'docs, READMEs, guides, specs, design docs, technical explanations',
   social: 'public posts: social media, blog posts, newsletters, forum posts',
+  pr: 'one-line pull request shares to other engineers: the PR link, then <-- and a short description',
   general:
     'anything else, or a mix; general style context draws on every category',
 };
+// How a sample arrived: by hand or after review, from an unattended
+// collect_writing run, or through the email inbox.
+export const ORIGINS = ['manual', 'auto', 'email'] as const;
+export type Origin = (typeof ORIGINS)[number];
+export function isOrigin(value: unknown): value is Origin {
+  return (
+    typeof value === 'string' && (ORIGINS as readonly string[]).includes(value)
+  );
+}
 export type SampleStatus = 'pending' | 'processing' | 'ready' | 'failed';
 export interface IngestParams {
   userId: string;
@@ -38,4 +49,8 @@ export const LIMITS = {
   rewriteMaxChars: 20000,
   commentMaxItems: 50,
   commentMaxChars: 2000,
+  inboxBytes: 10 * 1024 * 1024,
+  // Short emails are combined into one sample once a register has this much.
+  inboxBatchChars: 1000,
+  inboxDailyMessages: 100,
 } as const;

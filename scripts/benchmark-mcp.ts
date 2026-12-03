@@ -6,7 +6,7 @@ import {
 } from '@modelcontextprotocol/client';
 import { ulid } from 'ulid';
 import { extractFeatures } from '../packages/stylometry/src/index.ts';
-import { api, sql } from './cloudflare.ts';
+import { api, sql, vectorIndex } from './cloudflare.ts';
 
 // Admin-only synthetic load fixture. No server-side bypass or real writing is used.
 const session = JSON.parse(readFileSync('.build/mcp-session.json', 'utf8'));
@@ -45,6 +45,9 @@ const report: Record<string, unknown> = {
   k: 6,
 };
 try {
+  // The API token reaches Workers AI but not the gateway's OpenAI key. qwen
+  // vectors have the index's 1024 dimensions; this measures latency, so their
+  // scores against OpenAI query vectors do not matter.
   const embedding = await api<{ data: number[][] }>(
     'ai/run/@cf/qwen/qwen3-embedding-0.6b',
     'POST',
@@ -88,12 +91,12 @@ try {
       'vectors.ndjson',
     ),
   );
-  await api('vectorize/v2/indexes/style-chunks/upsert', 'POST', form);
+  await api(`vectorize/v2/indexes/${vectorIndex}/upsert`, 'POST', form);
   console.log('Seeded 200 synthetic samples; waiting for Vectorize visibility');
   const deadline = Date.now() + 120000;
   while (true) {
     const result = await api<{ matches: unknown[] }>(
-      'vectorize/v2/indexes/style-chunks/query',
+      `vectorize/v2/indexes/${vectorIndex}/query`,
       'POST',
       {
         vector: embedding.data[0],
@@ -159,7 +162,7 @@ try {
   throw error;
 } finally {
   for (let i = 0; i < ids.length; i += 100)
-    await api('vectorize/v2/indexes/style-chunks/delete_by_ids', 'POST', {
+    await api(`vectorize/v2/indexes/${vectorIndex}/delete_by_ids`, 'POST', {
       ids: ids.slice(i, i + 100).map((id) => `${id}-0`),
     });
   for (let i = 0; i < ids.length; i += 50) {

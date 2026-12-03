@@ -3,6 +3,8 @@ import { existsSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { publicOrigin, required } from './config.ts';
 const callback = `${publicOrigin}/callback`;
+// The web page signs in separately from MCP clients.
+const webCallback = `${publicOrigin}/app/callback`;
 const ownerEmail = required('TONES_OWNER_EMAIL');
 const auth0Domain = required('AUTH0_DOMAIN');
 const cli = process.env.AUTH0_CLI ?? 'auth0';
@@ -29,7 +31,7 @@ if (!clientId) {
       name: 'Tones',
       app_type: 'regular_web',
       token_endpoint_auth_method: 'client_secret_post',
-      callbacks: [callback],
+      callbacks: [callback, webCallback],
       grant_types: ['authorization_code'],
       oidc_conformant: true,
       is_first_party: true,
@@ -47,6 +49,16 @@ const app = run(['apps', 'show', clientId, '--reveal-secrets']) as {
   grant_types?: string[];
   jwt_configuration?: { alg?: string };
 };
+if (app.callbacks?.includes(callback) && !app.callbacks.includes(webCallback)) {
+  run([
+    'apps',
+    'update',
+    clientId,
+    '--callbacks',
+    [...app.callbacks, webCallback].join(','),
+  ]);
+  app.callbacks.push(webCallback);
+}
 if (
   !app.callbacks?.includes(callback) ||
   app.app_type !== 'regular_web' ||
@@ -116,7 +128,7 @@ console.log(
   JSON.stringify({
     name: 'Tones',
     clientId,
-    callback,
+    callbacks: [callback, webCallback],
     allowedIdentities: allowed.length,
     secretsSaved: 'workers/mcp/.dev.vars',
   }),

@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import type { Register } from '../../../packages/shared/src/index.ts';
+import type { Origin, Register } from '../../../packages/shared/src/index.ts';
 import type { IngestEnv } from './env.ts';
 import { deleteSample } from './deletion.ts';
 import { addSample } from './storage.ts';
@@ -18,7 +18,13 @@ export class IngestService extends WorkerEntrypoint<IngestEnv> {
   }
   addSample(
     userId: string,
-    input: { text: string; title: string; register: Register; source?: string },
+    input: {
+      text: string;
+      title: string;
+      register: Register;
+      source?: string;
+      origin?: Origin;
+    },
   ) {
     return addSample(this.env, userId, input);
   }

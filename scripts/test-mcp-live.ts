@@ -4,7 +4,7 @@ import {
   Client,
   StreamableHTTPClientTransport,
 } from '@modelcontextprotocol/client';
-import { api, sql } from './cloudflare.ts';
+import { api, sql, vectorIndex } from './cloudflare.ts';
 import { required } from './config.ts';
 const ingestOrigin = required('INGEST_ORIGIN');
 const session = JSON.parse(readFileSync('.build/mcp-session.json', 'utf8')) as {
@@ -116,6 +116,9 @@ try {
     [id],
   );
   assert.ok(row);
+  // The API token reaches Workers AI but not the gateway's OpenAI key. A qwen
+  // vector has the index's 1024 dimensions, and this check filters by sampleId,
+  // so a model mismatch with MODEL_EMBED does not affect it.
   const queryEmbedding = await api<{ data: number[][] }>(
     'ai/run/@cf/qwen/qwen3-embedding-0.6b',
     'POST',
@@ -125,7 +128,7 @@ try {
   let remaining = 1;
   while (Date.now() - deletedAt < 60000) {
     const result = await api<{ matches: unknown[] }>(
-      'vectorize/v2/indexes/style-chunks/query',
+      `vectorize/v2/indexes/${vectorIndex}/query`,
       'POST',
       {
         vector: queryEmbedding.data[0],
