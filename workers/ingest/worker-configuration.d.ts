@@ -6,8 +6,8 @@ interface __BaseEnv_IngestBindings {
 	VECTORIZE: VectorizeIndex;
 	OTEL_VPC: Fetcher;
 	AI: Ai;
-	MODEL_GUIDE: "anthropic/claude-opus-5-5";
-	MODEL_EMBED: "openai/text-embedding-3-large";
+	MODEL_GUIDE: "@cf/openai/gpt-oss-120b";
+	MODEL_EMBED: "@cf/qwen/qwen3-embedding-0.6b";
 	AI_GATEWAY_ID: "style-mcp";
 	AI_GATEWAY_EXTERNAL: "unified-gateway";
 	AUTH: Service /* entrypoint AuthService from style-mcp */;

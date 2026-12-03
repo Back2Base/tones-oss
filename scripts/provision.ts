@@ -60,15 +60,15 @@ mcp.kv_namespaces.find(
   (n: { binding: string }) => n.binding === 'OAUTH_KV',
 ).id = oauth.id;
 writeFileSync(mcpPath, JSON.stringify(mcp, null, 2) + '\n');
-ensure(['vectorize', 'list'], 'style-chunks-v2', [
+ensure(['vectorize', 'list'], 'style-chunks', [
   'vectorize',
   'create',
-  'style-chunks-v2',
+  'style-chunks',
   '--dimensions=1024',
   '--metric=cosine',
 ]);
 const indexes = wrangler(
-  ['vectorize', 'list-metadata-index', 'style-chunks-v2'],
+  ['vectorize', 'list-metadata-index', 'style-chunks'],
   true,
 );
 for (const property of ['register', 'sampleId'])
@@ -76,7 +76,7 @@ for (const property of ['register', 'sampleId'])
     wrangler([
       'vectorize',
       'create-metadata-index',
-      'style-chunks-v2',
+      'style-chunks',
       `--property-name=${property}`,
       '--type=string',
     ]);

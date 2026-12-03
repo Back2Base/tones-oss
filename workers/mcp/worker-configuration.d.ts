@@ -7,7 +7,7 @@ interface __BaseEnv_McpBindings {
 	OTEL_VPC: Fetcher;
 	AI: Ai;
 	PUBLIC_ORIGIN: "https://tones.example.com";
-	MODEL_EMBED: "openai/text-embedding-3-large";
+	MODEL_EMBED: "@cf/qwen/qwen3-embedding-0.6b";
 	MODEL_CLASSIFY: "@cf/cloudflare/clef-flash";
 	AI_GATEWAY_ID: "style-mcp";
 	AI_GATEWAY_EXTERNAL: "unified-gateway";
